@@ -3,6 +3,7 @@ import pandas as pd
 import numpy as np
 import ast
 import random
+from llm_explainer import print_explanation
 from sklearn.preprocessing import MultiLabelBinarizer, StandardScaler
 from sklearn.decomposition import PCA
 from sklearn.neighbors import NearestNeighbors
@@ -147,6 +148,8 @@ while True:
     print(recommend_outfits(user_input, price_sensitivity=0.5, tag_sensitivity=1))
 
 final_recommendation_count = int(input("Number of final recommendations: "))
-print(recommend_outfits(n=final_recommendation_count, price_sensitivity=0.5, tag_sensitivity=1))
+final_recommendations = recommend_outfits(n=final_recommendation_count, price_sensitivity=0.5, tag_sensitivity=1)
+print(final_recommendations)
+print_explanation([df.iloc[i]["name"] for i in user_history if valid_outfit_index(i)], final_recommendations)
 
 conn.close()
