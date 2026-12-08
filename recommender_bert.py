@@ -3,6 +3,7 @@ import pandas as pd
 import numpy as np
 import ast
 import torch
+from llm_explainer import print_explanation
 from transformers import BertTokenizer, BertModel
 
 # Load BERT model and tokenizer
@@ -105,4 +106,6 @@ while True:
         print(recommendations)
 
 final_recommendation_count = int(input("Number of final recommendations: "))
-print(recommend_outfits(n=final_recommendation_count, price_sensitivity=0.5))
+final_recommendations = recommend_outfits(n=final_recommendation_count, price_sensitivity=0.5)
+print(final_recommendations)
+print_explanation([df.loc[i, "name"] for i in user_history if i in df.index], final_recommendations)

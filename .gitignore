@@ -1,2 +1,3 @@
 __pycache__/
 name_embeddings.npy
+embeddings_*.npy

@@ -19,6 +19,8 @@ Content-based outfit recommendation over a clothing-rental catalogue (`outfits.c
 | `recommender_tags_pca.py` | Method 1: tags + prices, PCA, cosine k-NN |
 | `recommender_name_embeddings.py` | Method 2: Method 1 plus DistilBERT name embeddings, BallTree |
 | `recommender_bert.py` | Method 3: BERT description/tag embeddings, weighted k-NN |
+| `rag_chat.py` | Natural-language RAG chat: Ollama query parsing, TF-IDF retrieval, grounded answers |
+| `llm_explainer.py` | Shared Ollama client and recommendation explainer |
 
 ## Methods explored
 
@@ -79,6 +81,34 @@ python recommender_bert.py
 `recommender_bert.py` exposes `recommend_outfits(outfit_name, n, price_sensitivity, description_weight, tags_weight)`.
 
 > Note: `recommender_bert.py` computes BERT embeddings for every row on startup, which can be slow on CPU.
+
+## Natural-language RAG chat (`rag_chat.py`)
+
+Ask for outfits in plain English; a local Ollama model grounds its answers in the catalogue.
+
+1. **Understand** – Ollama turns the message (plus recent chat turns, so "something cheaper" works) into search keywords and optional `max_price`/`min_price`.
+2. **Retrieve** – hybrid search over name, description and tags: Ollama embeddings (`nomic-embed-text`, so "gown" finds dresses) blended 60/40 with TF-IDF keywords; price filters applied; size variants de-duplicated. Catalogue embeddings are built once on first run (`ollama pull nomic-embed-text`) and cached in `embeddings_<model>.npy`.
+3. **Generate** – Ollama recommends from the retrieved items only.
+
+```bash
+python rag_chat.py            # needs Ollama running
+python rag_chat.py --no-embed # LLM, but TF-IDF-only retrieval
+python rag_chat.py --no-llm   # no Ollama at all (TF-IDF retrieval only)
+```
+
+Requires `pandas`, `numpy` and `scikit-learn`. Falls back to TF-IDF retrieval if embeddings fail, and to a plain list of matches if the chat model is unreachable. Set `OLLAMA_EMBED_MODEL` to use a different embedding model.
+
+## LLM explanations (Ollama)
+
+After the final recommendations, each script asks a local Ollama model (`llm_explainer.py`) to explain why the items suit the search history and suggest an outfit combination. It uses only the retrieved items, needs no extra Python packages, and is skipped silently if Ollama isn't running.
+
+```bash
+ollama pull llama3.1 && ollama serve
+python recommender_bert.py            # LLM on
+python recommender_bert.py --no-llm   # LLM off
+```
+
+Configure with `OLLAMA_MODEL` (default `llama3.1`) and `OLLAMA_URL` (default `http://localhost:11434`).
 
 ## Data
 

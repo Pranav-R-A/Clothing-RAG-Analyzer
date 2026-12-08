@@ -11,6 +11,8 @@ from sklearn.neighbors import BallTree
 from sklearn.preprocessing import MultiLabelBinarizer, StandardScaler
 from transformers import AutoModel, AutoTokenizer
 
+from llm_explainer import print_explanation
+
 CSV_PATH = "./outfits.csv"
 DB_PATH = "./outfits.db"
 EMBEDDING_CACHE = "./name_embeddings.npy"
@@ -176,7 +178,9 @@ def main():
 
     if recommender.history:
         count = input("Number of final recommendations: ").strip()
-        print(recommender.recommend(n=int(count) if count.isdigit() else 10))
+        final = recommender.recommend(n=int(count) if count.isdigit() else 10)
+        print(final)
+        print_explanation([recommender.df.loc[i, "name"] for i in recommender.history], final)
 
 
 if __name__ == "__main__":
