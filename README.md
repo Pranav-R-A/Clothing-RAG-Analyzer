@@ -15,10 +15,38 @@ Content-based outfit recommendation over a clothing-rental catalogue (`outfits.c
 |------|---------|
 | `outfits.csv` | Source dataset (id, name, description, prices, `outfit_tags`, `tag_categories`, ...) |
 | `outfits.db` | SQLite database generated from the CSV |
-| `csv_sqlite.py` | Converts `outfits.csv` to the `vibrent_clothes` table in `outfits.db` |
-| `full_working.py` | Pipeline using multi-label tag encoding + scaled prices + PCA + `NearestNeighbors` |
-| `full.py` | Extended version (BallTree, transformer embeddings, parallelism) |
-| `new.py` | BERT (`bert-base-uncased`) embeddings of descriptions and tags with weighted k-NN recommendations |
+| `csv_to_sqlite.py` | Converts `outfits.csv` to the `vibrent_clothes` table in `outfits.db` |
+| `recommender_tags_pca.py` | Method 1: tags + prices, PCA, cosine k-NN |
+| `recommender_name_embeddings.py` | Method 2: Method 1 plus DistilBERT name embeddings, BallTree (experimental) |
+| `recommender_bert.py` | Method 3: BERT description/tag embeddings, weighted k-NN |
+
+## Methods explored
+
+All methods share the same preprocessing and interactive loop: clean the CSV and drop out-of-stock items, type outfit names to build a history, then request final recommendations.
+
+### 1. Tags and prices (`recommender_tags_pca.py`)
+1. Load into SQLite and encode tags with `MultiLabelBinarizer`.
+2. Impute missing values; scale the price columns plus the tag matrix with `StandardScaler`.
+3. Reduce to at most 50 dimensions with `PCA`.
+4. Fit brute-force cosine `NearestNeighbors`.
+5. Resolve the typed name with a SQL `LIKE` query.
+6. Average the history vectors (recent items weighted more) and take the 30 nearest neighbours.
+7. Re-rank by distance, Gaussian price proximity and tag cosine similarity.
+8. Mix in previous recommendations, shuffle, keep the top `n`, sort by price.
+
+### 2. Name embeddings (`recommender_name_embeddings.py`)
+Method 1 plus:
+- DistilBERT (CLS token) embeddings of outfit names concatenated to the PCA features.
+- A `BallTree` index, typed names resolved by cosine similarity over the name embeddings, and neighbour queries run in a `multiprocessing` pool.
+- Tag similarity as overlap between tag lists.
+
+Status: unfinished. `name_embeddings = name_embeddings` inside `recommend_outfits` raises `UnboundLocalError`, and the worker pool may not see `ball_tree` on spawn-based platforms.
+
+### 3. Semantic text embeddings (`recommender_bert.py`)
+1. Embed each description and each tag string separately with `bert-base-uncased` (CLS token).
+2. Average the history embeddings and run two brute-force Euclidean k-NN searches (descriptions, tags).
+3. Score candidates as `w_desc/(1+d_desc) + w_tags/(1+d_tags)`.
+4. Re-rank by Gaussian price proximity to the average history price and keep the top `n`.
 
 ## Requirements
 
@@ -35,18 +63,18 @@ Run from the repository root (scripts read `./outfits.csv`).
 
 ```bash
 # Build the SQLite database from the CSV
-python csv_sqlite.py
+python csv_to_sqlite.py
 
-# Tag/price-based recommender
-python full_working.py
+# Method 1: tag/price-based recommender
+python recommender_tags_pca.py
 
-# BERT embedding-based recommender (downloads bert-base-uncased on first run)
-python new.py
+# Method 3: BERT embedding-based recommender (downloads bert-base-uncased on first run)
+python recommender_bert.py
 ```
 
-`new.py` exposes `recommend_outfits(outfit_name, n, price_sensitivity, description_weight, tags_weight)`.
+`recommender_bert.py` exposes `recommend_outfits(outfit_name, n, price_sensitivity, description_weight, tags_weight)`.
 
-> Note: `new.py` computes BERT embeddings for every row on startup, which can be slow on CPU.
+> Note: `recommender_bert.py` computes BERT embeddings for every row on startup, which can be slow on CPU.
 
 ## Data
 
