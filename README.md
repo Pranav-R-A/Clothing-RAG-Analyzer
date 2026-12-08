@@ -17,7 +17,7 @@ Content-based outfit recommendation over a clothing-rental catalogue (`outfits.c
 | `outfits.db` | SQLite database generated from the CSV |
 | `csv_to_sqlite.py` | Converts `outfits.csv` to the `vibrent_clothes` table in `outfits.db` |
 | `recommender_tags_pca.py` | Method 1: tags + prices, PCA, cosine k-NN |
-| `recommender_name_embeddings.py` | Method 2: Method 1 plus DistilBERT name embeddings, BallTree (experimental) |
+| `recommender_name_embeddings.py` | Method 2: Method 1 plus DistilBERT name embeddings, BallTree |
 | `recommender_bert.py` | Method 3: BERT description/tag embeddings, weighted k-NN |
 
 ## Methods explored
@@ -35,12 +35,13 @@ All methods share the same preprocessing and interactive loop: clean the CSV and
 8. Mix in previous recommendations, shuffle, keep the top `n`, sort by price.
 
 ### 2. Name embeddings (`recommender_name_embeddings.py`)
-Method 1 plus:
-- DistilBERT (CLS token) embeddings of outfit names concatenated to the PCA features.
-- A `BallTree` index, typed names resolved by cosine similarity over the name embeddings, and neighbour queries run in a `multiprocessing` pool.
-- Tag similarity as overlap between tag lists.
-
-Status: unfinished. `name_embeddings = name_embeddings` inside `recommend_outfits` raises `UnboundLocalError`, and the worker pool may not see `ball_tree` on spawn-based platforms.
+1. Same cleaning as Method 1 (price/tag features, scaling, PCA to at most 50 dims), L2-normalised.
+2. Embed outfit names with `distilbert-base-uncased` (batched, mean pooling, L2-normalised); embeddings are cached in `name_embeddings.npy`.
+3. Concatenate both into one feature vector per outfit and index it with a `BallTree`.
+4. Typed names resolve by substring match, falling back to cosine similarity over the name embeddings.
+5. Query the tree with the recency-weighted average of the history vectors (100 candidates, history excluded).
+6. Score each candidate as `(1 - p - t) * feature similarity + t * mean tag Jaccard + p * Gaussian price proximity`, where `p` is `price_sensitivity` and `t` is `tag_sensitivity` (must sum to at most 1).
+7. Return the top `n`, sorted by price. Results are deterministic.
 
 ### 3. Semantic text embeddings (`recommender_bert.py`)
 1. Embed each description and each tag string separately with `bert-base-uncased` (CLS token).
@@ -67,6 +68,9 @@ python csv_to_sqlite.py
 
 # Method 1: tag/price-based recommender
 python recommender_tags_pca.py
+
+# Method 2: tags/prices + name embeddings (BallTree)
+python recommender_name_embeddings.py
 
 # Method 3: BERT embedding-based recommender (downloads bert-base-uncased on first run)
 python recommender_bert.py

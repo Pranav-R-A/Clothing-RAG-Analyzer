@@ -1,222 +1,183 @@
-import sqlite3
-import pandas as pd
-import numpy as np
+"""Outfit recommender: tag/price PCA features + DistilBERT name embeddings, BallTree search."""
 import ast
-import random
-from sklearn.preprocessing import MultiLabelBinarizer, StandardScaler
+import os
+import sqlite3
+
+import numpy as np
+import pandas as pd
+import torch
 from sklearn.decomposition import PCA
 from sklearn.neighbors import BallTree
-from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import MultiLabelBinarizer, StandardScaler
 from transformers import AutoModel, AutoTokenizer
-import torch
-from numba import njit
-import multiprocessing
-from joblib import Parallel, delayed
 
-# Load dataset
-file_path = "./outfits.csv"
-try:
-    df = pd.read_csv(file_path, encoding="ISO-8859-1")
-except FileNotFoundError:
-    print("❌ File not found. Please ensure the file path is correct.")
-    exit()
+CSV_PATH = "./outfits.csv"
+DB_PATH = "./outfits.db"
+EMBEDDING_CACHE = "./name_embeddings.npy"
+MODEL_NAME = "distilbert-base-uncased"
+PRICE_COLUMNS = ["retailPrice", "pricePerWeek", "pricePerMonth"]
+UNAVAILABLE_KEYWORDS = ["out of stock", "not available", "sold", "oos"]
 
-# Normalize outfit names and tags
-df["name"] = df["name"].str.strip().str.lower()
-df["outfit_tags"] = df["outfit_tags"].apply(lambda x: ast.literal_eval(x) if isinstance(x, str) else [])
-df["outfit_tags"] = df["outfit_tags"].apply(lambda x: ", ".join(x) if isinstance(x, list) else x)
 
-# Remove out-of-stock items
-unavailable_keywords = ["out of stock", "not available", "sold", "oos"]
-df = df[~df["name"].str.contains("|".join(unavailable_keywords), case=False, na=False)]
-
-# Save to SQLite database
-db_path = "./outfits.db"
-conn = sqlite3.connect(db_path)
-df.to_sql("vibrent_clothes", conn, if_exists="replace", index=False)
-conn.execute("CREATE INDEX IF NOT EXISTS idx_name ON vibrent_clothes (name);")
-conn.execute("CREATE INDEX IF NOT EXISTS idx_retailPrice ON vibrent_clothes (retailPrice);")
-
-# Encode outfit tags
-mlb = MultiLabelBinarizer()
-tags_encoded = mlb.fit_transform(df["outfit_tags"].apply(lambda x: x.split(", ") if isinstance(x, str) else []))
-tags_df = pd.DataFrame(tags_encoded, columns=mlb.classes_)
-
-# Convert price columns to numeric
-price_columns = ["retailPrice", "pricePerWeek", "pricePerMonth"]
-for col in price_columns:
-    if col in df.columns:
+def load_catalogue():
+    df = pd.read_csv(CSV_PATH, encoding="ISO-8859-1")
+    df["name"] = df["name"].astype(str).str.strip().str.lower()
+    df["outfit_tags"] = df["outfit_tags"].apply(
+        lambda x: ast.literal_eval(x) if isinstance(x, str) else []
+    )
+    df = df[~df["name"].str.contains("|".join(UNAVAILABLE_KEYWORDS), case=False, na=False)]
+    for col in PRICE_COLUMNS:
         df[col] = pd.to_numeric(df[col], errors="coerce")
+    # Reset the index so every feature matrix below is aligned with df positions
+    return df.dropna(subset=PRICE_COLUMNS).reset_index(drop=True)
 
-# Drop all rows with NaN values in price columns
-df = df.dropna(subset=price_columns).reset_index(drop=True)
 
-# Separate numeric and categorical columns
-numeric_cols = df.select_dtypes(include=['float64', 'int64']).columns
-categorical_cols = df.select_dtypes(include=['object']).columns
+def save_to_sqlite(df):
+    out = df.copy()
+    out["outfit_tags"] = out["outfit_tags"].apply(", ".join)
+    with sqlite3.connect(DB_PATH) as conn:
+        out.to_sql("vibrent_clothes", conn, if_exists="replace", index=False)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_name ON vibrent_clothes (name);")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_retailPrice ON vibrent_clothes (retailPrice);")
 
-# Create imputers
-numeric_imputer = SimpleImputer(strategy='mean')
-categorical_imputer = SimpleImputer(strategy='most_frequent')
 
-# Apply imputers
-df[numeric_cols] = numeric_imputer.fit_transform(df[numeric_cols])
-df[categorical_cols] = categorical_imputer.fit_transform(df[categorical_cols])
+def l2_normalize(matrix):
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    return matrix / np.clip(norms, 1e-12, None)
 
-# Standardize and encode data
-scaler = StandardScaler()
-df_encoded = pd.concat([df[price_columns], tags_df], axis=1)
-df_encoded_scaled = scaler.fit_transform(df_encoded)
 
-# Check for NaN and infinite values
-if np.isnan(df_encoded_scaled).any():
-    print("NaN values found. Replacing with mean...")
-    imputer = SimpleImputer(strategy='mean')
-    df_encoded_scaled_imputed = imputer.fit_transform(df_encoded_scaled)
-else:
-    df_encoded_scaled_imputed = df_encoded_scaled
+def build_structured_features(df):
+    tags_encoded = MultiLabelBinarizer().fit_transform(df["outfit_tags"])
+    matrix = np.hstack([df[PRICE_COLUMNS].to_numpy(dtype=float), tags_encoded])
+    scaled = np.nan_to_num(StandardScaler().fit_transform(matrix))
+    pca = PCA(n_components=min(50, scaled.shape[1]))
+    return l2_normalize(pca.fit_transform(scaled))
 
-if np.isinf(df_encoded_scaled_imputed).any():
-    print("Infinite values found. Replacing with finite numbers...")
-    df_encoded_scaled_imputed = np.nan_to_num(df_encoded_scaled_imputed, posinf=1e10, neginf=-1e10)
 
-# Apply PCA
-pca = PCA(n_components=min(50, df_encoded.shape[1]))
-df_encoded_pca = pca.fit_transform(df_encoded_scaled_imputed)
+class NameEncoder:
+    def __init__(self):
+        self.tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+        self.model = AutoModel.from_pretrained(MODEL_NAME).eval()
 
-# NLP Integration for Outfit Names
-tokenizer = AutoTokenizer.from_pretrained("distilbert-base-uncased")
-model = AutoModel.from_pretrained("distilbert-base-uncased")
+    @torch.no_grad()
+    def encode(self, texts, batch_size=64):
+        chunks = []
+        for start in range(0, len(texts), batch_size):
+            batch = self.tokenizer(
+                texts[start:start + batch_size],
+                return_tensors="pt", padding=True, truncation=True, max_length=64,
+            )
+            hidden = self.model(**batch).last_hidden_state
+            mask = batch["attention_mask"].unsqueeze(-1).to(hidden.dtype)
+            chunks.append(((hidden * mask).sum(1) / mask.sum(1)).numpy())  # mean pooling
+        return l2_normalize(np.vstack(chunks))
 
-def get_name_embeddings(names):
-    inputs = tokenizer(names, return_tensors="pt", padding=True, truncation=True)
-    outputs = model(**inputs)
-    embeddings = outputs.last_hidden_state[:, 0, :]  # Use the embedding of the first token (CLS)
-    return embeddings.detach().numpy()
 
-# Generate name embeddings
-name_embeddings = get_name_embeddings(df["name"].tolist())
+def load_name_embeddings(encoder, names):
+    if os.path.exists(EMBEDDING_CACHE):
+        cached = np.load(EMBEDDING_CACHE)
+        if cached.shape[0] == len(names):
+            return cached
+    embeddings = encoder.encode(names)
+    np.save(EMBEDDING_CACHE, embeddings)
+    return embeddings
 
-# Combine PCA features with name embeddings
-combined_features = np.concatenate((df_encoded_pca, name_embeddings), axis=1)
 
-# Train BallTree model
-ball_tree = BallTree(combined_features, leaf_size=40)
+class OutfitRecommender:
+    def __init__(self, name_weight=1.0, candidate_pool=100):
+        self.df = load_catalogue()
+        save_to_sqlite(self.df)
+        self.encoder = NameEncoder()
+        self.name_embeddings = load_name_embeddings(self.encoder, self.df["name"].tolist())
+        structured = build_structured_features(self.df)
+        self.features = np.hstack([structured, name_weight * self.name_embeddings])
+        self.tree = BallTree(self.features, leaf_size=40)
+        self.tag_sets = [set(tags) for tags in self.df["outfit_tags"]]
+        self.price_std = float(self.df["retailPrice"].std()) or 1.0
+        self.candidate_pool = candidate_pool
+        self.history = []
 
-# User history and recommendation tracking
-user_history = []
-previous_recommendations = []
+    def find_outfit(self, query):
+        query = query.strip().lower()
+        if not query:
+            return None
+        matches = self.df.index[self.df["name"].str.contains(query, regex=False)]
+        if len(matches):
+            return int(matches[0])
+        similarities = self.name_embeddings @ self.encoder.encode([query])[0]
+        return int(np.argmax(similarities))
 
-def valid_outfit_index(index):
-    return 0 <= index < len(df)
+    def add_to_history(self, query):
+        idx = self.find_outfit(query)
+        if idx is None:
+            return None
+        if idx in self.history:
+            self.history.remove(idx)
+        self.history.append(idx)  # most recent last
+        return idx
 
-def parallel_task(index):
-    # Perform some task here
-    distances, indices = ball_tree.query(combined_features[index], k=30)
-    return indices
+    def recommend(self, n=10, price_sensitivity=0.2, tag_sensitivity=0.3):
+        if not self.history:
+            print("No outfit history yet. Search for an outfit first.")
+            return None
+        if price_sensitivity < 0 or tag_sensitivity < 0 or price_sensitivity + tag_sensitivity > 1:
+            raise ValueError("price_sensitivity and tag_sensitivity must be >= 0 and sum to <= 1")
 
-def recommend_outfits(outfit_name=None, n=10, price_sensitivity=0.7, tag_sensitivity=0.3):
-    global previous_recommendations
-    
-    outfit_tags = []
-    
-    if outfit_name:
-        outfit_name = outfit_name.strip().lower()
-        
-        # Generate embedding for user input
-        user_input_embedding = get_name_embeddings([outfit_name])[0]
-        
-        # Find closest matching outfit names
-        name_embeddings = name_embeddings
-        similarities = np.dot(name_embeddings, user_input_embedding) / (np.linalg.norm(name_embeddings, axis=1) * np.linalg.norm(user_input_embedding))
-        closest_indices = np.argsort(-similarities)[:5]  # Get indices of top 5 closest matches
-        
-        # Query database for closest matching outfits
-        closest_outfits = []
-        for index in closest_indices:
-            query = "SELECT rowid, outfit_tags, retailPrice FROM vibrent_clothes WHERE rowid = ?"
-            result = conn.execute(query, (index + 1,)).fetchone()
-            if result:
-                closest_outfits.append({
-                    "rowid": result[0],
-                    "outfit_tags": result[1],
-                    "retailPrice": result[2]
-                })
-        
-        if not closest_outfits:
-            print("❌ No matching outfits found.")
-            return
-        
-        # Use the first closest match for further processing
-        closest_outfit = closest_outfits[0]
-        outfit_index = closest_outfit["rowid"] - 1
-        if not valid_outfit_index(outfit_index):
-            print("❌ Outfit index out of range. Try another search.")
-            return
+        weights = np.linspace(1, 2, len(self.history))  # recent searches count more
+        query_vec = np.average(self.features[self.history], axis=0, weights=weights).reshape(1, -1)
+        target_price = np.average(self.df.loc[self.history, "retailPrice"], weights=weights)
 
-        outfit_tags = closest_outfit["outfit_tags"].split(", ") if closest_outfit["outfit_tags"] else []
-        target_price = closest_outfit["retailPrice"]
+        k = min(len(self.df), self.candidate_pool + len(self.history))
+        distances, indices = self.tree.query(query_vec, k=k)
+        seen = set(self.history)
+        pairs = [(i, d) for i, d in zip(indices[0], distances[0]) if i not in seen]
+        if not pairs:
+            print("No candidates found.")
+            return None
+        candidates = np.array([i for i, _ in pairs])
+        dist = np.array([d for _, d in pairs])
 
-        if outfit_index not in user_history:
-            user_history.append(outfit_index)
-    
-    valid_history = [i for i in user_history if valid_outfit_index(i)]
-    if not valid_history:
-        print("❌ No valid outfit history found.")
-        return
+        feature_score = 1 - dist / max(dist.max(), 1e-12)
+        tag_score = np.array([
+            np.mean([
+                len(self.tag_sets[c] & self.tag_sets[h]) / max(len(self.tag_sets[c] | self.tag_sets[h]), 1)
+                for h in self.history
+            ])
+            for c in candidates
+        ])
+        price_diff = np.abs(self.df.loc[candidates, "retailPrice"].to_numpy() - target_price)
+        price_score = np.exp(-price_diff ** 2 / (2 * self.price_std ** 2))
 
-    # Parallelize nearest neighbors query
-    with multiprocessing.Pool() as pool:
-        indices_list = pool.map(parallel_task, valid_history)
-    
-    # Combine indices
-    candidate_indices = set()
-    for indices in indices_list:
-        candidate_indices.update(indices)
-    
-    candidate_indices = list(candidate_indices)
-    
-    if outfit_name:
-        # Calculate tag similarity using tags from the searched outfit
-        target_tags = [tag for tag in outfit_tags if tag]
-        tag_similarities = []
-        for index in candidate_indices:
-            candidate_tags = df.iloc[index]["outfit_tags"].split(", ")
-            common_tags = set(target_tags) & set(candidate_tags)
-            similarity = len(common_tags) / max(len(target_tags), len(candidate_tags))
-            tag_similarities.append(similarity)
-        
-        # Calculate price differences
-        price_diffs = np.abs(df.iloc[candidate_indices]["retailPrice"] - target_price)
-        price_scores = np.exp(-price_diffs**2 / (2 * (price_sensitivity * np.std(df["retailPrice"]))**2))
-        
-        # Combine tag and price scores
-        combined_scores = (1 - price_sensitivity - tag_sensitivity) * np.array([np.linalg.norm(combined_features[i] - combined_features[outfit_index]) for i in candidate_indices]) + price_sensitivity * (1 - price_scores) + tag_sensitivity * np.array(tag_similarities)
-        
-        sorted_indices = [candidate_indices[i] for i in np.argsort(combined_scores)]
-    else:
-        sorted_indices = candidate_indices
+        score = (
+            (1 - price_sensitivity - tag_sensitivity) * feature_score
+            + tag_sensitivity * tag_score
+            + price_sensitivity * price_score
+        )
+        top = candidates[np.argsort(-score)[:n]]
 
-    combined_indices = list(set(sorted_indices + previous_recommendations))
-    random.shuffle(combined_indices)
-    
-    final_indices = [i for i in combined_indices if valid_outfit_index(i)][:n]
-    previous_recommendations = final_indices[:n]
+        result = self.df.loc[top, ["name", "retailPrice", "outfit_tags"]].copy()
+        result["outfit_tags"] = result["outfit_tags"].apply(", ".join)
+        result = result.sort_values("retailPrice")
+        result["retailPrice"] = result["retailPrice"].apply(lambda x: f"${x:,.2f}")
+        return result
 
-    recommendations = df.iloc[final_indices][["name", "retailPrice", "outfit_tags"]]
-    recommendations = recommendations.sort_values(by="retailPrice", ascending=True, inplace=False)
-    
-    recommendations["retailPrice"] = recommendations["retailPrice"].apply(lambda x: f"${x:,.2f}")
 
-    return recommendations
+def main():
+    recommender = OutfitRecommender()
+    while True:
+        user_input = input("Enter outfit name (type 'done' to finish searching): ").strip()
+        if user_input.lower() == "done":
+            break
+        idx = recommender.add_to_history(user_input)
+        if idx is None:
+            continue
+        print(f"Matched: {recommender.df.loc[idx, 'name']}")
+        print(recommender.recommend(n=10))
 
-while True:
-    user_input = input("Enter outfit name (type 'done' to finish searching): ")
-    if user_input.lower() == 'done':
-        break
-    print(recommend_outfits(user_input, price_sensitivity=0.7, tag_sensitivity=0.3))
+    if recommender.history:
+        count = input("Number of final recommendations: ").strip()
+        print(recommender.recommend(n=int(count) if count.isdigit() else 10))
 
-final_recommendation_count = int(input("Number of final recommendations: "))
-print(recommend_outfits(n=final_recommendation_count, price_sensitivity=0.9, tag_sensitivity=0.1))
 
-conn.close()
+if __name__ == "__main__":
+    main()
